@@ -5,6 +5,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var webView: WKWebView!
     var serverProcess: Process?
+    // Menü çubuğu sayacı: sayfa başlığı "⏱ 12:34 Ders · Pusulapp" olduğunda saatin yanında görünür
+    var statusItem: NSStatusItem?
+    var titleObservation: NSKeyValueObservation?
+    var appActivity: NSObjectProtocol?
+
+    func updateStatusItem(from pageTitle: String?) {
+        let title = pageTitle ?? ""
+        guard title.hasPrefix("⏱") || title.hasPrefix("⏸") else {
+            if let item = statusItem {
+                NSStatusBar.system.removeStatusItem(item)
+                statusItem = nil
+            }
+            return
+        }
+        let text = title.components(separatedBy: " · ").first ?? title
+        if statusItem == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item.button?.target = self
+            item.button?.action = #selector(showMainWindow)
+            item.button?.toolTip = "Pusulapp'i aç"
+            statusItem = item
+        }
+        statusItem?.button?.attributedTitle = NSAttributedString(
+            string: text,
+            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)]
+        )
+    }
+
+    @objc func showMainWindow() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         startServerIfNeeded()
@@ -37,6 +69,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         // Medya ve seslerin sorunsuz çalışması
         config.mediaTypesRequiringUserActionForPlayback = []
+        // Pencere arkada ya da küçültülmüşken de sayaç ve ortak oda çalışmaya devam etsin
+        if #available(macOS 14.0, *) {
+            config.preferences.inactiveSchedulingPolicy = .none
+        }
+        ProcessInfo.processInfo.disableAutomaticTermination("Pusulapp sayacı")
+        appActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "Pusulapp sayacı ve ortak oda")
 
         // Web verilerinin (localStorage) kalıcı olması için standart default veri deposu
         config.websiteDataStore = WKWebsiteDataStore.default()
@@ -44,6 +82,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
         window.contentView?.addSubview(webView)
+
+        // Sayfa başlığındaki sayacı menü çubuğuna yansıt
+        titleObservation = webView.observe(\.title, options: [.initial, .new]) { [weak self] wv, _ in
+            DispatchQueue.main.async { self?.updateStatusItem(from: wv.title) }
+        }
 
         // Arka plan koyu tema uyumu
         webView.setValue(false, forKey: "drawsBackground")

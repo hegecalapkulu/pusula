@@ -3274,6 +3274,13 @@
     const fromMode = uiState.timer.mode;
     const switchAfterComplete = (nextMode) => {
       switchTimerMode(nextMode, null, false);
+      // Ders bitince mola kendiliğinden başlar (mola bitince ders, Başlat'a basılınca başlar)
+      if (nextMode !== "study") {
+        uiState.timer.running = true;
+        uiState.timer.targetTimestamp = Date.now() + uiState.timer.remainingSeconds * 1000;
+        saveTimerState();
+        updateTimerDOM();
+      }
       if (!fromRoom) {
         broadcastTimerAction("SWITCH_MODE", {
           mode: nextMode,
@@ -3386,6 +3393,79 @@
     }
 
     updateRoomChatLock();
+    updateTimerOutsideViews(t, formatted);
+  }
+
+  // ---------- Sayacı sayfa dışından görme ----------
+  // 1) Sekme / pencere başlığı: "⏱ 12:34 Ders" (tarayıcı sekmesi ve Mac uygulamasının menü çubuğu bunu okur)
+  // 2) Chrome/Edge: her şeyin üstünde duran mini sayaç penceresi (Document Picture-in-Picture)
+  const BASE_DOC_TITLE = document.title;
+  const miniTimer = { win: null };
+
+  function timerModeShort(mode) {
+    return mode === "study" ? "Ders" : mode === "short_break" ? "Mola" : "Uzun Mola";
+  }
+
+  function updateTimerOutsideViews(t, formatted) {
+    const active = t.running || (t.remainingSeconds > 0 && t.remainingSeconds < t.totalSeconds);
+    const newTitle = active
+      ? `${t.running ? "⏱" : "⏸"} ${formatted} ${timerModeShort(t.mode)} · Pusulapp`
+      : BASE_DOC_TITLE;
+    if (document.title !== newTitle) document.title = newTitle;
+
+    const w = miniTimer.win;
+    if (w && !w.closed) {
+      const d = w.document;
+      const set = (id, v) => { const el = d.getElementById(id); if (el && el.textContent !== v) el.textContent = v; };
+      set("mtDigits", formatted);
+      set("mtMode", timerModeShort(t.mode));
+      set("mtBtn", t.running ? "⏸" : "▶");
+      d.body.dataset.mode = t.mode;
+      const pct = t.totalSeconds > 0 ? Math.min(100, Math.max(0, ((t.totalSeconds - t.remainingSeconds) / t.totalSeconds) * 100)) : 0;
+      const fill = d.getElementById("mtFill");
+      if (fill) fill.style.width = `${pct}%`;
+    }
+  }
+
+  function isMiniTimerSupported() {
+    return "documentPictureInPicture" in window;
+  }
+
+  async function openMiniTimer() {
+    if (!isMiniTimerSupported()) {
+      showToast("ℹ️ Mini sayaç Chrome ve Edge'de çalışır. Sayacı sekme başlığından da görebilirsin.");
+      return;
+    }
+    if (miniTimer.win && !miniTimer.win.closed) { miniTimer.win.focus(); return; }
+    let w;
+    try {
+      w = await window.documentPictureInPicture.requestWindow({ width: 220, height: 130 });
+    } catch (err) {
+      console.warn("Mini timer error:", err);
+      showToast("⚠️ Mini sayaç açılamadı.");
+      return;
+    }
+    miniTimer.win = w;
+    const d = w.document;
+    d.title = "Pusulapp Sayaç";
+    const style = d.createElement("style");
+    style.textContent = `
+      html,body{margin:0;height:100%;}
+      body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#141a24;color:#f1f4f9;
+        display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;user-select:none;}
+      body[data-mode="short_break"],body[data-mode="long_break"]{background:#12261f;}
+      #mtMode{font-size:12px;letter-spacing:.08em;text-transform:uppercase;opacity:.75;}
+      #mtDigits{font-size:44px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1;}
+      #mtBar{width:80%;height:4px;border-radius:2px;background:rgba(255,255,255,.15);overflow:hidden;}
+      #mtFill{height:100%;width:0;background:#6ea8fe;}
+      body[data-mode="short_break"] #mtFill,body[data-mode="long_break"] #mtFill{background:#4cc38a;}
+      #mtBtn{border:0;border-radius:999px;width:34px;height:34px;font-size:15px;cursor:pointer;background:rgba(255,255,255,.12);color:inherit;}
+      #mtBtn:hover{background:rgba(255,255,255,.22);}`;
+    d.head.appendChild(style);
+    d.body.innerHTML = `<div id="mtMode"></div><div id="mtDigits"></div><div id="mtBar"><div id="mtFill"></div></div><button id="mtBtn" title="Başlat / Duraklat"></button>`;
+    d.getElementById("mtBtn").addEventListener("click", () => toggleTimerStartPause());
+    w.addEventListener("pagehide", () => { miniTimer.win = null; });
+    updateTimerDOM();
   }
 
   function renderTimerView() {
@@ -4718,7 +4798,7 @@
   const ROOM_CLIENT_ID_KEY = "pusulapp_room_client_id_v1";
   const ROOM_SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
   const ROOM_HEARTBEAT_MS = 4000;
-  const ROOM_SILENCE_TIMEOUT_MS = 15000;
+  const ROOM_SILENCE_TIMEOUT_MS = 45000; // arka plan sekmesi yavaşlamasına karşı geniş tutuldu
   const ROOM_GUEST_GRACE_MS = 90000;
   const ROOM_RECONNECT_WINDOW_MS = 90000;
   const ROOM_INITIAL_JOIN_WINDOW_MS = 25000;
@@ -5456,9 +5536,27 @@
   const ROOM_HOST_ACCEPTS = new Set(["PING", "PONG"]);
 
   // ---------- Kalp atışı ----------
+  // Arka plandaki sekmede tarayıcı setInterval'ı dakikada bire kadar yavaşlatır; bu da
+  // kalp atışını geciktirip arkadaşı odadan düşürüyordu. Web Worker zamanlayıcıları bu
+  // yavaşlatmadan etkilenmez. Worker açılamazsa normal setInterval'a düşülür.
+  function startBackgroundInterval(fn, ms) {
+    try {
+      const src = `let id=null;onmessage=(e)=>{clearInterval(id);if(e.data>0)id=setInterval(()=>postMessage(0),e.data);};`;
+      const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      const worker = new Worker(url);
+      URL.revokeObjectURL(url);
+      worker.onmessage = () => fn();
+      worker.postMessage(ms);
+      return { stop() { try { worker.postMessage(0); worker.terminate(); } catch (_) {} } };
+    } catch (_) {
+      const id = setInterval(fn, ms);
+      return { stop() { clearInterval(id); } };
+    }
+  }
+
   function startRoomHeartbeat() {
     if (roomState.heartbeatTimer) return;
-    roomState.heartbeatTimer = setInterval(roomHeartbeatTick, ROOM_HEARTBEAT_MS);
+    roomState.heartbeatTimer = startBackgroundInterval(roomHeartbeatTick, ROOM_HEARTBEAT_MS);
   }
 
   function roomHeartbeatTick() {
@@ -5528,7 +5626,7 @@
   // ---------- Oturumu kapatma ----------
   function teardownRoom({ notifyPeers = false } = {}) {
     roomState.sessionToken++;
-    clearInterval(roomState.heartbeatTimer);
+    if (roomState.heartbeatTimer) roomState.heartbeatTimer.stop();
     [roomState.reconnectTimer, roomState.connectTimeoutTimer, roomState.signalingRetryTimer, roomState.hostOpenTimer].forEach((t) => clearTimeout(t));
     roomState.heartbeatTimer = null;
     roomState.reconnectTimer = null;
@@ -7319,6 +7417,13 @@
       });
     }
 
+    // Mini sayaç yalnızca destekleyen tarayıcıda görünür (Mac uygulamasında sayaç menü çubuğunda)
+    const btnMiniTimer = document.getElementById("btnMiniTimer");
+    if (btnMiniTimer) {
+      if (isMiniTimerSupported()) btnMiniTimer.addEventListener("click", openMiniTimer);
+      else btnMiniTimer.style.display = "none";
+    }
+
     document.querySelectorAll("[data-set-mins]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const mins = Number(btn.dataset.setMins);
@@ -7923,7 +8028,8 @@
     };
 
     tick();
-    setInterval(tick, 1000);
+    // Arka planda da süre tam zamanında bitsin ve oda zamanında haberdar olsun
+    startBackgroundInterval(tick, 1000);
   }
 
   // =========================================================
