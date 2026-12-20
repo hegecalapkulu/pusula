@@ -3274,13 +3274,11 @@
     const fromMode = uiState.timer.mode;
     const switchAfterComplete = (nextMode) => {
       switchTimerMode(nextMode, null, false);
-      // Ders bitince mola kendiliğinden başlar (mola bitince ders, Başlat'a basılınca başlar)
-      if (nextMode !== "study") {
-        uiState.timer.running = true;
-        uiState.timer.targetTimestamp = Date.now() + uiState.timer.remainingSeconds * 1000;
-        saveTimerState();
-        updateTimerDOM();
-      }
+      // Süre bitince sıradaki aşama (ders → mola, mola → ders) kendiliğinden başlar
+      uiState.timer.running = true;
+      uiState.timer.targetTimestamp = Date.now() + uiState.timer.remainingSeconds * 1000;
+      saveTimerState();
+      updateTimerDOM();
       if (!fromRoom) {
         broadcastTimerAction("SWITCH_MODE", {
           mode: nextMode,
